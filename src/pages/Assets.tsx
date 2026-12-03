@@ -59,6 +59,16 @@ const Assets = () => {
   const [selectedTxCashId, setSelectedTxCashId] = useState<string>('')
   const [selectedManualCashId, setSelectedManualCashId] = useState<string>('')
 
+  const { executeSearch: executeAddSearch, searchResults, setSearchResults, searching } = useAssetSearch()
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
+
+  const [manualAsset, setManualAsset] = useState<any | null>(null)
+  const [manualForm, setManualForm] = useState({
+    value: '', principal: '', interest_rate: '', maturity_days: '', start_date: getTodayDate()
+  })
+  const [manualSaving, setManualSaving] = useState(false)
+  const [manualError, setManualError] = useState('')
+
   const selectedType = ASSET_TYPES.find(t => t.value === form.type)
   const isManual = ['bes', 'vadeli', 'nakit', 'doviz'].includes(form.type)
   const isVadeli = form.type === 'vadeli'
@@ -137,16 +147,6 @@ const Assets = () => {
       return data?.[0] || resolvedLocal || null
     }
   }
-  
-  const { executeSearch: executeAddSearch, searchResults, setSearchResults, searching } = useAssetSearch()
-  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
-  
-  const [manualAsset, setManualAsset] = useState<any | null>(null)
-  const [manualForm, setManualForm] = useState({
-    value: '', principal: '', interest_rate: '', maturity_days: '', start_date: getTodayDate()
-  })
-  const [manualSaving, setManualSaving] = useState(false)
-  const [manualError, setManualError] = useState('')
   
   const editModalRef = useFocusTrap(!!editAsset, () => setEditAsset(null))
   const txModalRef = useFocusTrap(!!txAsset, () => setTxAsset(null))
