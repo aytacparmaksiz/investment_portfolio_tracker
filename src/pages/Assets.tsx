@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
 import { isUSD, getCurrentValue, getCostValue } from '../lib/calculations'
+import { getCashAccounts, resolveSelectedCashAccount, calculateUpdatedCashBalance } from '../lib/cashAccounts'
 import { useAuth } from '../context/AuthContext'
 import { usePortfolio } from '../context/PortfolioContext'
 import { useToast } from '../context/ToastContext'
@@ -53,12 +54,89 @@ const Assets = () => {
   const [creditCashOnSell, setCreditCashOnSell] = useState(true)
   const [deductCashOnBuy, setDeductCashOnBuy] = useState(true)
   const [deductCashOnNewAsset, setDeductCashOnNewAsset] = useState(true)
+  const [syncCashOnManualDoviz, setSyncCashOnManualDoviz] = useState(true)
+  const [selectedNewAssetCashId, setSelectedNewAssetCashId] = useState<string>('')
+  const [selectedTxCashId, setSelectedTxCashId] = useState<string>('')
+  const [selectedManualCashId, setSelectedManualCashId] = useState<string>('')
+
+  const selectedType = ASSET_TYPES.find(t => t.value === form.type)
+  const isManual = ['bes', 'vadeli', 'nakit', 'doviz'].includes(form.type)
+  const isVadeli = form.type === 'vadeli'
 
   const activePid = portfolioId || contextPortfolioId
-  const cashAsset = assets.find((a: any) => a.portfolio_id === activePid && a.type === 'nakit')
-  const availableCash = cashAsset ? Number(cashAsset.quantity || 0) : 0
-  const usdCashAsset = assets.find((a: any) => a.portfolio_id === activePid && (a.type === 'doviz' && a.symbol === 'USD'))
-  const availableUsdCash = usdCashAsset ? Number(usdCashAsset.quantity || 0) : 0
+  const tryCashAccounts = getCashAccounts(assets, activePid, false)
+  const usdCashAccounts = getCashAccounts(assets, activePid, true)
+
+  const newAssetUsesUsd = !isManual && isUSD(form.type)
+  const newAssetCashAccounts = newAssetUsesUsd ? usdCashAccounts : tryCashAccounts
+  const activeNewAssetCash = resolveSelectedCashAccount(newAssetCashAccounts, selectedNewAssetCashId)
+
+  const txUsesUsd = txAsset ? isUSD(txAsset.type) : false
+  const txCashAccounts = txUsesUsd ? usdCashAccounts : tryCashAccounts
+  const activeTxCash = resolveSelectedCashAccount(txCashAccounts, selectedTxCashId)
+
+  const activeManualCash = resolveSelectedCashAccount(tryCashAccounts, selectedManualCashId)
+
+  // Seçili hesap ID'lerini geçerli liste değiştiğinde senkronize et
+  useEffect(() => {
+    if (newAssetCashAccounts.length > 0 && !newAssetCashAccounts.some((a: any) => a.id === selectedNewAssetCashId)) {
+      setSelectedNewAssetCashId(newAssetCashAccounts[0].id)
+    } else if (newAssetCashAccounts.length === 0 && selectedNewAssetCashId) {
+      setSelectedNewAssetCashId('')
+    }
+  }, [form.type, assets.length, activePid])
+
+  useEffect(() => {
+    if (txAsset) {
+      if (txCashAccounts.length > 0 && !txCashAccounts.some((a: any) => a.id === selectedTxCashId)) {
+        setSelectedTxCashId(txCashAccounts[0].id)
+      } else if (txCashAccounts.length === 0 && selectedTxCashId) {
+        setSelectedTxCashId('')
+      }
+    }
+  }, [txAsset?.id, assets.length, activePid])
+
+  useEffect(() => {
+    if (manualAsset?.type === 'doviz') {
+      if (tryCashAccounts.length > 0 && !tryCashAccounts.some((a: any) => a.id === selectedManualCashId)) {
+        setSelectedManualCashId(tryCashAccounts[0].id)
+      }
+    }
+  }, [manualAsset?.id, assets.length, activePid])
+
+  const fetchTargetCashAccount = async (targetPid: string, isUsdAccount: boolean, preferredId?: string) => {
+    const localPool = getCashAccounts(assets, targetPid, isUsdAccount)
+    const resolvedLocal = resolveSelectedCashAccount(localPool, preferredId)
+    const lookupId = preferredId || resolvedLocal?.id
+
+    if (lookupId) {
+      const { data } = await supabase
+        .from('assets')
+        .select('*')
+        .eq('id', lookupId)
+        .maybeSingle()
+      if (data) return data
+    }
+
+    if (isUsdAccount) {
+      const { data } = await supabase
+        .from('assets')
+        .select('*')
+        .eq('portfolio_id', targetPid)
+        .eq('type', 'doviz')
+        .eq('symbol', 'USD')
+        .limit(1)
+      return data?.[0] || resolvedLocal || null
+    } else {
+      const { data } = await supabase
+        .from('assets')
+        .select('*')
+        .eq('portfolio_id', targetPid)
+        .eq('type', 'nakit')
+        .limit(1)
+      return data?.[0] || resolvedLocal || null
+    }
+  }
   
   const { executeSearch: executeAddSearch, searchResults, setSearchResults, searching } = useAssetSearch()
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set())
@@ -107,11 +185,6 @@ const Assets = () => {
     }
     setLoading(false)
   }
-
-  const selectedType = ASSET_TYPES.find(t => t.value === form.type)
-  const isManual = ['bes', 'vadeli', 'nakit', 'doviz'].includes(form.type)
-  const isVadeli = form.type === 'vadeli'
-
 
   const handleSymbolSearch = (value: string) => {
     setForm({ ...form, symbol: value })
@@ -192,17 +265,15 @@ const Assets = () => {
         const curEur = prices['EURTRY=X'] || ((prices['USDTRY=X'] || FALLBACK_USD_RATE) * 1.08)
         await supabase.from('assets').update({ quantity: Number(form.manual_value), avg_cost: curEur, symbol: 'EUR' }).eq('id', asset.id)
       }
-      if (form.type === 'doviz') {
+      if (form.type === 'doviz' && deductCashOnNewAsset) {
         const sym = (form.symbol || 'USD').toUpperCase()
         const rate = sym === 'EUR' ? (prices['EURTRY=X'] || ((prices['USDTRY=X'] || FALLBACK_USD_RATE) * 1.08)) : (prices[`${sym}TRY=X`] || prices['USDTRY=X'] || FALLBACK_USD_RATE)
         const costTRY = Number(form.manual_value) * rate
         if (costTRY > 0) {
-          const { data: dbCash } = await supabase.from('assets').select('*').eq('portfolio_id', targetPid).eq('type', 'nakit').maybeSingle()
-          const cashAsset = dbCash || assets.find((a: any) => a.portfolio_id === targetPid && a.type === 'nakit')
-          if (cashAsset) {
-            const currentQty = Number(cashAsset.quantity || 0)
-            const newQty = Math.round((currentQty - costTRY) * 100) / 100
-            await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', cashAsset.id)
+          const targetCash = await fetchTargetCashAccount(targetPid, false, selectedNewAssetCashId)
+          if (targetCash) {
+            const newQty = calculateUpdatedCashBalance(targetCash.quantity, -costTRY)
+            await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', targetCash.id)
           } else if (targetPid) {
             await supabase.from('assets').insert({ portfolio_id: targetPid, name: 'Nakit (TL)', symbol: 'TL', type: 'nakit', quantity: -Math.round(costTRY * 100) / 100, avg_cost: 1 })
           }
@@ -239,30 +310,19 @@ const Assets = () => {
       }
     }
 
-    // Yeni varlık alımında tutarı Nakit hesabından düş
+    // Yeni varlık alımında tutarı seçili Nakit / Döviz hesabından düş
     let newAssetCashNotice = ''
     if (!isManual && deductCashOnNewAsset && form.quantity && form.avg_cost) {
       const isUsdType = isUSD(form.type)
-      const currentRate = prices['USDTRY=X'] || (form.manualRate ? Number(form.manualRate) : 34)
-      let usdCash = null
-      if (isUsdType) {
-        const { data: dbUsdCash } = await supabase
-          .from('assets')
-          .select('*')
-          .eq('portfolio_id', targetPid)
-          .eq('type', 'doviz').eq('symbol', 'USD')
-          .maybeSingle()
-        usdCash = dbUsdCash || assets.find((a: any) => a.portfolio_id === targetPid && (a.type === 'doviz' && a.symbol === 'USD'))
-      }
 
       if (isUsdType) {
         const costUSD = Number(form.avg_cost) * Number(form.quantity)
         if (costUSD > 0) {
+          const usdCash = await fetchTargetCashAccount(targetPid, true, selectedNewAssetCashId)
           if (usdCash) {
-            const currentQty = Number(usdCash.quantity || 0)
-            const newQty = Math.round((currentQty - costUSD) * 100) / 100
+            const newQty = calculateUpdatedCashBalance(usdCash.quantity, -costUSD)
             await supabase.from('assets').update({ quantity: newQty }).eq('id', usdCash.id)
-            newAssetCashNotice = ` ($${costUSD.toFixed(2)} USD nakitten düşüldü)`
+            newAssetCashNotice = ` ($${costUSD.toFixed(2)} "${usdCash.name}" hesabından düşüldü)`
           } else if (targetPid) {
             await supabase.from('assets').insert({
               portfolio_id: targetPid,
@@ -276,20 +336,13 @@ const Assets = () => {
           }
         }
       } else {
-        const costTRY = isUsdType ? Number(form.avg_cost) * Number(form.quantity) * currentRate : Number(form.avg_cost) * Number(form.quantity)
+        const costTRY = Number(form.avg_cost) * Number(form.quantity)
         if (costTRY > 0) {
-          const { data: dbCash } = await supabase
-            .from('assets')
-            .select('*')
-            .eq('portfolio_id', targetPid)
-            .eq('type', 'nakit')
-            .maybeSingle()
-          const cashAsset = dbCash || assets.find((a: any) => a.portfolio_id === targetPid && a.type === 'nakit')
-          if (cashAsset) {
-            const currentQty = Number(cashAsset.quantity || 0)
-            const newQty = Math.round((currentQty - costTRY) * 100) / 100
-            await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', cashAsset.id)
-            newAssetCashNotice = ` (₺${Math.round(costTRY).toLocaleString('tr-TR')} nakitten düşüldü)`
+          const targetCash = await fetchTargetCashAccount(targetPid, false, selectedNewAssetCashId)
+          if (targetCash) {
+            const newQty = calculateUpdatedCashBalance(targetCash.quantity, -costTRY)
+            await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', targetCash.id)
+            newAssetCashNotice = ` (₺${Math.round(costTRY).toLocaleString('tr-TR')} "${targetCash.name}" hesabından düşüldü)`
           } else if (targetPid) {
             await supabase.from('assets').insert({
               portfolio_id: targetPid,
@@ -376,11 +429,10 @@ const Assets = () => {
       const tryValue = Number(assetToDelete.quantity || 0) * rate
       if (tryValue > 0) {
         const targetPid = assetToDelete.portfolio_id || portfolioId || contextPortfolioId
-        const { data: dbCash } = await supabase.from('assets').select('*').eq('portfolio_id', targetPid).eq('type', 'nakit').maybeSingle()
-        const cashAsset = dbCash || assets.find((a: any) => a.portfolio_id === targetPid && a.type === 'nakit')
-        if (cashAsset) {
-          const newQty = Math.round((Number(cashAsset.quantity || 0) + tryValue) * 100) / 100
-          await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', cashAsset.id)
+        const targetCash = await fetchTargetCashAccount(targetPid, false)
+        if (targetCash) {
+          const newQty = calculateUpdatedCashBalance(targetCash.quantity, tryValue)
+          await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', targetCash.id)
         } else if (targetPid) {
           await supabase.from('assets').insert({ portfolio_id: targetPid, name: 'Nakit (TL)', symbol: 'TL', type: 'nakit', quantity: Math.round(tryValue * 100) / 100, avg_cost: 1 })
         }
@@ -396,6 +448,8 @@ const Assets = () => {
     setTxType('buy')
     setCreditCashOnSell(true)
     setDeductCashOnBuy(true)
+    const matchingCash = getCashAccounts(assets, asset.portfolio_id || activePid, isUSD(asset.type))
+    setSelectedTxCashId(matchingCash[0]?.id || '')
     setTxForm({ quantity: '', price: '', tryTotal: '', date: getTodayDate(), note: '', manualRate: '' })
     setTxRateNotFound(false)
     
@@ -429,28 +483,19 @@ const Assets = () => {
     const { error } = await addTransaction(txAsset.id, txType, Number(txForm.quantity), finalPrice, txForm.date, txForm.note, tryRate, tryTotal)
     if (error) { setTxError('Hata: ' + error.message); setTxSaving(false); return }
 
-    // Satış tutarını otomatik Nakit hesabına aktar
+    // Satış tutarını seçili Nakit / Döviz hesabına aktar
     let cashCreditedNotice = ''
     if (txType === 'sell' && creditCashOnSell) {
       const targetPid = txAsset.portfolio_id || portfolioId || contextPortfolioId
-      let usdCash = null
-      if (usdType) {
-        const { data: dbUsdCash } = await supabase
-          .from('assets')
-          .select('*')
-          .eq('portfolio_id', targetPid)
-          .eq('type', 'doviz').eq('symbol', 'USD')
-          .maybeSingle()
-        usdCash = dbUsdCash || assets.find((a: any) => a.portfolio_id === targetPid && (a.type === 'doviz' && a.symbol === 'USD'))
-      }
 
       if (usdType) {
         const proceedsUSD = finalPrice * Number(txForm.quantity)
         if (proceedsUSD > 0) {
+          const usdCash = await fetchTargetCashAccount(targetPid, true, selectedTxCashId)
           if (usdCash) {
-            const currentQty = Number(usdCash.quantity || 0)
-            const newQty = Math.round((currentQty + proceedsUSD) * 100) / 100
+            const newQty = calculateUpdatedCashBalance(usdCash.quantity, proceedsUSD)
             await supabase.from('assets').update({ quantity: newQty }).eq('id', usdCash.id)
+            cashCreditedNotice = ` ($${proceedsUSD.toFixed(2)} "${usdCash.name}" hesabına aktarıldı)`
           } else if (targetPid) {
             await supabase.from('assets').insert({
               portfolio_id: targetPid,
@@ -460,23 +505,17 @@ const Assets = () => {
               quantity: Math.round(proceedsUSD * 100) / 100,
               avg_cost: prices['USDTRY=X'] || FALLBACK_USD_RATE
             })
+            cashCreditedNotice = ` ($${proceedsUSD.toFixed(2)} USD döviz hesabına aktarıldı)`
           }
-          cashCreditedNotice = ` ($${proceedsUSD.toFixed(2)} USD döviz hesabına aktarıldı)`
         }
       } else {
         const proceedsTRY = tryTotal || (finalPrice * Number(txForm.quantity))
         if (proceedsTRY > 0) {
-          const { data: dbCash } = await supabase
-            .from('assets')
-            .select('*')
-            .eq('portfolio_id', targetPid)
-            .eq('type', 'nakit')
-            .maybeSingle()
-          const cashAsset = dbCash || assets.find((a: any) => a.portfolio_id === targetPid && a.type === 'nakit')
-          if (cashAsset) {
-            const currentQty = Number(cashAsset.quantity || 0)
-            const newQty = Math.round((currentQty + proceedsTRY) * 100) / 100
-            await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', cashAsset.id)
+          const targetCash = await fetchTargetCashAccount(targetPid, false, selectedTxCashId)
+          if (targetCash) {
+            const newQty = calculateUpdatedCashBalance(targetCash.quantity, proceedsTRY)
+            await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', targetCash.id)
+            cashCreditedNotice = ` (₺${Math.round(proceedsTRY).toLocaleString('tr-TR')} "${targetCash.name}" hesabına aktarıldı)`
           } else if (targetPid) {
             await supabase.from('assets').insert({
               portfolio_id: targetPid,
@@ -486,35 +525,25 @@ const Assets = () => {
               quantity: Math.round(proceedsTRY * 100) / 100,
               avg_cost: 1
             })
+            cashCreditedNotice = ` (₺${Math.round(proceedsTRY).toLocaleString('tr-TR')} nakite aktarıldı)`
           }
-          cashCreditedNotice = ` (₺${Math.round(proceedsTRY).toLocaleString('tr-TR')} nakite aktarıldı)`
         }
       }
     }
 
-    // Alım yapıldığında tutarı Nakit hesabından düş
+    // Alım yapıldığında tutarı seçili Nakit / Döviz hesabından düş
     let cashDeductedNotice = ''
     if (txType === 'buy' && deductCashOnBuy) {
       const targetPid = txAsset.portfolio_id || portfolioId || contextPortfolioId
-      let usdCash = null
-      if (usdType) {
-        const { data: dbUsdCash } = await supabase
-          .from('assets')
-          .select('*')
-          .eq('portfolio_id', targetPid)
-          .eq('type', 'doviz').eq('symbol', 'USD')
-          .maybeSingle()
-        usdCash = dbUsdCash || assets.find((a: any) => a.portfolio_id === targetPid && (a.type === 'doviz' && a.symbol === 'USD'))
-      }
 
       if (usdType) {
         const costUSD = finalPrice * Number(txForm.quantity)
         if (costUSD > 0) {
+          const usdCash = await fetchTargetCashAccount(targetPid, true, selectedTxCashId)
           if (usdCash) {
-            const currentQty = Number(usdCash.quantity || 0)
-            const newQty = Math.round((currentQty - costUSD) * 100) / 100
+            const newQty = calculateUpdatedCashBalance(usdCash.quantity, -costUSD)
             await supabase.from('assets').update({ quantity: newQty }).eq('id', usdCash.id)
-            cashDeductedNotice = ` ($${costUSD.toFixed(2)} USD döviz hesabından düşüldü)`
+            cashDeductedNotice = ` ($${costUSD.toFixed(2)} "${usdCash.name}" hesabından düşüldü)`
           } else if (targetPid) {
             await supabase.from('assets').insert({
               portfolio_id: targetPid,
@@ -530,18 +559,11 @@ const Assets = () => {
       } else {
         const costTRY = tryTotal || (finalPrice * Number(txForm.quantity))
         if (costTRY > 0) {
-          const { data: dbCash } = await supabase
-            .from('assets')
-            .select('*')
-            .eq('portfolio_id', targetPid)
-            .eq('type', 'nakit')
-            .maybeSingle()
-          const cashAsset = dbCash || assets.find((a: any) => a.portfolio_id === targetPid && a.type === 'nakit')
-          if (cashAsset) {
-            const currentQty = Number(cashAsset.quantity || 0)
-            const newQty = Math.round((currentQty - costTRY) * 100) / 100
-            await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', cashAsset.id)
-            cashDeductedNotice = ` (₺${Math.round(costTRY).toLocaleString('tr-TR')} nakitten düşüldü)`
+          const targetCash = await fetchTargetCashAccount(targetPid, false, selectedTxCashId)
+          if (targetCash) {
+            const newQty = calculateUpdatedCashBalance(targetCash.quantity, -costTRY)
+            await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', targetCash.id)
+            cashDeductedNotice = ` (₺${Math.round(costTRY).toLocaleString('tr-TR')} "${targetCash.name}" hesabından düşüldü)`
           } else if (targetPid) {
             await supabase.from('assets').insert({
               portfolio_id: targetPid,
@@ -612,25 +634,15 @@ const Assets = () => {
     const isUsdType = isUSD(txAsset.type)
     const targetPid = txAsset.portfolio_id || portfolioId || contextPortfolioId
     if (targetPid) {
-      let usdCashAsset: any = null
-      if (isUsdType) {
-        const { data: dbUsdCash } = await supabase
-          .from('assets')
-          .select('*')
-          .eq('portfolio_id', targetPid)
-          .eq('type', 'doviz').eq('symbol', 'USD')
-          .maybeSingle()
-        usdCashAsset = dbUsdCash || assets.find((a: any) => a.portfolio_id === targetPid && (a.type === 'doviz' && a.symbol === 'USD'))
-      }
-
       if (isUsdType) {
         const usdAmount = Number(txToDelete.quantity || 0) * Number(txToDelete.price || 0)
         if (usdAmount > 0) {
+          const usdCashAsset = await fetchTargetCashAccount(targetPid, true, selectedTxCashId)
           if (txToDelete.type === 'buy') {
             if (usdCashAsset) {
-              const currentQty = Number(usdCashAsset.quantity || 0)
-              const newQty = Math.round((currentQty + usdAmount) * 100) / 100
+              const newQty = calculateUpdatedCashBalance(usdCashAsset.quantity, usdAmount)
               await supabase.from('assets').update({ quantity: newQty }).eq('id', usdCashAsset.id)
+              cashNotice = ` ($${usdAmount.toFixed(2)} "${usdCashAsset.name}" hesabına iade edildi)`
             } else {
               await supabase.from('assets').insert({
                 portfolio_id: targetPid,
@@ -640,13 +652,12 @@ const Assets = () => {
                 quantity: Math.round(usdAmount * 100) / 100,
                 avg_cost: prices['USDTRY=X'] || FALLBACK_USD_RATE
               })
+              cashNotice = ` ($${usdAmount.toFixed(2)} USD döviz hesabına iade edildi)`
             }
-            cashNotice = ` ($${usdAmount.toFixed(2)} USD döviz hesabına iade edildi)`
           } else if (txToDelete.type === 'sell' && usdCashAsset) {
-            const currentQty = Number(usdCashAsset.quantity || 0)
-            const newQty = Math.round((currentQty - usdAmount) * 100) / 100
+            const newQty = calculateUpdatedCashBalance(usdCashAsset.quantity, -usdAmount)
             await supabase.from('assets').update({ quantity: newQty }).eq('id', usdCashAsset.id)
-            cashNotice = ` ($${usdAmount.toFixed(2)} USD döviz hesabından düşüldü)`
+            cashNotice = ` ($${usdAmount.toFixed(2)} "${usdCashAsset.name}" hesabından düşüldü)`
           }
         }
       } else {
@@ -658,21 +669,13 @@ const Assets = () => {
           : (Number(txToDelete.quantity || 0) * Number(txToDelete.price || 0) * effectiveRate)
 
         if (tryAmount > 0) {
-          const { data: dbCash } = await supabase
-            .from('assets')
-            .select('*')
-            .eq('portfolio_id', targetPid)
-            .eq('type', 'nakit')
-            .maybeSingle()
-
-          const cashAsset = dbCash || assets.find((a: any) => a.portfolio_id === targetPid && a.type === 'nakit')
+          const targetCash = await fetchTargetCashAccount(targetPid, false, selectedTxCashId)
 
           if (txToDelete.type === 'buy') {
-            if (cashAsset) {
-              const currentQty = Number(cashAsset.quantity || 0)
-              const newQty = Math.round((currentQty + tryAmount) * 100) / 100
-              await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', cashAsset.id)
-              cashNotice = ` (₺${Math.round(tryAmount).toLocaleString('tr-TR')} nakite iade edildi)`
+            if (targetCash) {
+              const newQty = calculateUpdatedCashBalance(targetCash.quantity, tryAmount)
+              await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', targetCash.id)
+              cashNotice = ` (₺${Math.round(tryAmount).toLocaleString('tr-TR')} "${targetCash.name}" hesabına iade edildi)`
             } else {
               await supabase.from('assets').insert({
                 portfolio_id: targetPid,
@@ -685,11 +688,10 @@ const Assets = () => {
               cashNotice = ` (₺${Math.round(tryAmount).toLocaleString('tr-TR')} nakite iade edildi)`
             }
           } else if (txToDelete.type === 'sell') {
-            if (cashAsset) {
-              const currentQty = Number(cashAsset.quantity || 0)
-              const newQty = Math.round((currentQty - tryAmount) * 100) / 100
-              await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', cashAsset.id)
-              cashNotice = ` (₺${Math.round(tryAmount).toLocaleString('tr-TR')} nakitten düşüldü)`
+            if (targetCash) {
+              const newQty = calculateUpdatedCashBalance(targetCash.quantity, -tryAmount)
+              await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', targetCash.id)
+              cashNotice = ` (₺${Math.round(tryAmount).toLocaleString('tr-TR')} "${targetCash.name}" hesabından düşüldü)`
             }
           }
         }
@@ -714,6 +716,11 @@ const Assets = () => {
     const isCashAsset = ['nakit', 'doviz'].includes(asset.type)
     const currentValue = isCashAsset ? Number(asset.quantity || 0) : Number(lastManualValue || asset.principal || 0)
     setManualAsset(asset)
+    setSyncCashOnManualDoviz(true)
+    if (asset.type === 'doviz') {
+      const tryAccounts = getCashAccounts(assets, asset.portfolio_id || activePid, false)
+      setSelectedManualCashId(tryAccounts[0]?.id || '')
+    }
     
     setManualForm({
       value: currentValue ? String(currentValue) : '',
@@ -746,15 +753,13 @@ const Assets = () => {
       if (error) { setManualError(error.message); setManualSaving(false); return }
 
       const diff = value - Number(manualAsset.quantity || 0)
-      if (diff !== 0) {
+      if (diff !== 0 && syncCashOnManualDoviz) {
         const diffTRY = diff * rate
         const targetPid = manualAsset.portfolio_id || portfolioId || contextPortfolioId
-        const { data: dbCash } = await supabase.from('assets').select('*').eq('portfolio_id', targetPid).eq('type', 'nakit').maybeSingle()
-        const cashAsset = dbCash || assets.find((a: any) => a.portfolio_id === targetPid && a.type === 'nakit')
-        if (cashAsset) {
-          const currentQty = Number(cashAsset.quantity || 0)
-          const newQty = Math.round((currentQty - diffTRY) * 100) / 100
-          await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', cashAsset.id)
+        const targetCash = await fetchTargetCashAccount(targetPid, false, selectedManualCashId)
+        if (targetCash) {
+          const newQty = calculateUpdatedCashBalance(targetCash.quantity, -diffTRY)
+          await supabase.from('assets').update({ quantity: newQty, avg_cost: 1 }).eq('id', targetCash.id)
         } else if (diffTRY < 0 && targetPid) {
           await supabase.from('assets').insert({ portfolio_id: targetPid, name: 'Nakit (TL)', symbol: 'TL', type: 'nakit', quantity: Math.round(Math.abs(diffTRY) * 100) / 100, avg_cost: 1 })
         } else if (diffTRY > 0 && targetPid) {
@@ -819,6 +824,132 @@ const Assets = () => {
     if (next.has(type)) next.delete(type)
     else next.add(type)
     setExpandedGroups(next)
+  }
+
+  const formatAccountBalance = (qty: number, isUsdAcc: boolean) => {
+    if (isHidden) return '••••••'
+    return isUsdAcc
+      ? `$${Number(qty || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })}`
+      : `₺${Math.round(Number(qty || 0)).toLocaleString('tr-TR')}`
+  }
+
+  const renderCashAccountPanel = (opts: {
+    checkboxId: string
+    checked: boolean
+    onCheckedChange: (val: boolean) => void
+    isUsdAccount: boolean
+    accounts: any[]
+    selectedAccount: any | null
+    onSelectAccount: (id: string) => void
+    mode: 'deduct' | 'credit' | 'sync'
+  }) => {
+    const { checkboxId, checked, onCheckedChange, isUsdAccount, accounts, selectedAccount, onSelectAccount, mode } = opts
+    const currencyLabel = isUsdAccount ? 'USD ($)' : 'Nakit (TL)'
+    const activeName = selectedAccount?.name || currencyLabel
+    const activeBal = selectedAccount ? Number(selectedAccount.quantity || 0) : 0
+    const showMultiPanel = checked && accounts.length > 1
+
+    const actionText =
+      mode === 'credit'
+        ? <>💰 Satış tutarını <strong>{accounts.length > 1 ? 'seçili' : activeName}</strong> hesabına aktar</>
+        : mode === 'sync'
+          ? <>💰 Farkı <strong>{accounts.length > 1 ? 'seçili TL' : activeName}</strong> hesabıma yansıt</>
+          : <>💰 Alım tutarını <strong>{accounts.length > 1 ? 'seçili' : activeName}</strong> hesabımdan düş</>
+
+    const panelTitle =
+      mode === 'credit'
+        ? (isUsdAccount ? 'Aktarılacak USD Hesabını Seç' : 'Aktarılacak TL Hesabını Seç')
+        : (isUsdAccount ? 'Düşülecek USD Hesabını Seç' : 'Düşülecek TL Hesabını Seç')
+
+    return (
+      <div style={{
+        background: 'var(--bg-elevated)',
+        border: '1px solid var(--border)',
+        borderRadius: '12px',
+        padding: '10px 14px',
+        marginBottom: '16px'
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0 }}>
+            <input
+              type="checkbox"
+              id={checkboxId}
+              checked={checked}
+              onChange={e => onCheckedChange(e.target.checked)}
+              style={{ width: '18px', height: '18px', accentColor: 'var(--accent)', cursor: 'pointer', flexShrink: 0 }}
+            />
+            <label htmlFor={checkboxId} style={{ fontSize: '13px', color: 'var(--text-primary)', cursor: 'pointer', fontWeight: '600', lineHeight: '1.35' }}>
+              {actionText}
+            </label>
+          </div>
+          {!showMultiPanel && (
+            <span style={{ fontSize: '11px', color: activeBal > 0 ? 'var(--green)' : 'var(--text-secondary)', fontWeight: '700', whiteSpace: 'nowrap' }}>
+              {formatAccountBalance(activeBal, isUsdAccount)}
+            </span>
+          )}
+        </div>
+
+        {showMultiPanel && (
+          <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px solid var(--border)' }}>
+            <p style={{ fontSize: '11px', fontWeight: '700', color: 'var(--text-secondary)', marginBottom: '8px', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+              {panelTitle}
+            </p>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: '8px' }}>
+              {accounts.map((acc: any) => {
+                const isSelected = selectedAccount?.id === acc.id
+                const bal = Number(acc.quantity || 0)
+                return (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    onClick={() => onSelectAccount(acc.id)}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'flex-start',
+                      gap: '3px',
+                      padding: '9px 11px',
+                      borderRadius: '10px',
+                      background: isSelected ? 'var(--accent-dim)' : 'var(--bg-card)',
+                      border: `1.5px solid ${isSelected ? 'var(--accent)' : 'var(--border)'}`,
+                      cursor: 'pointer',
+                      textAlign: 'left',
+                      transition: 'all 0.15s ease',
+                      width: '100%'
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', gap: '6px' }}>
+                      <span style={{ fontSize: '12px', fontWeight: '700', color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {acc.name}
+                      </span>
+                      <span style={{
+                        width: '16px',
+                        height: '16px',
+                        borderRadius: '50%',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        fontSize: '10px',
+                        fontWeight: '800',
+                        flexShrink: 0,
+                        background: isSelected ? 'var(--accent)' : 'transparent',
+                        border: `1.5px solid ${isSelected ? 'var(--accent)' : 'var(--border)'}`,
+                        color: 'white'
+                      }}>
+                        {isSelected ? '✓' : ''}
+                      </span>
+                    </div>
+                    <span style={{ fontSize: '12px', fontWeight: '700', color: bal > 0 ? 'var(--green)' : bal < 0 ? 'var(--red)' : 'var(--text-secondary)' }}>
+                      {formatAccountBalance(bal, isUsdAccount)}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    )
   }
 
   const card = { background: 'var(--bg-card)', border: '1px solid var(--border)', borderRadius: '16px', padding: '20px', boxShadow: 'var(--shadow)' }
@@ -1008,60 +1139,26 @@ const Assets = () => {
               <label style={labelStyle}>Not (opsiyonel)</label>
               <input type="text" value={txForm.note} onChange={e => setTxForm({ ...txForm, note: e.target.value })} placeholder="Örn: Uzun vadeli alım" style={inputStyle} />
             </div>
-            {txType === 'buy' && (
-              <div style={{
-                background: 'var(--bg-elevated)',
-                border: '1px solid var(--border)',
-                borderRadius: '10px',
-                padding: '10px 14px',
-                marginBottom: '16px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '10px'
-              }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                  <input
-                    type="checkbox"
-                    id="deductCashBuy"
-                    checked={deductCashOnBuy}
-                    onChange={e => setDeductCashOnBuy(e.target.checked)}
-                    style={{ width: '18px', height: '18px', accentColor: 'var(--accent)', cursor: 'pointer' }}
-                  />
-                  <label htmlFor="deductCashBuy" style={{ fontSize: '13px', color: 'var(--text-primary)', cursor: 'pointer', fontWeight: '600' }}>
-                    💰 Alım tutarını <strong>{isUSD(txAsset.type) && usdCashAsset ? 'USD Nakit ($)' : 'Nakit'}</strong> hesabımdan düş
-                  </label>
-                </div>
-                <span style={{ fontSize: '11px', color: (isUSD(txAsset.type) && usdCashAsset ? availableUsdCash > 0 : availableCash > 0) ? 'var(--green)' : 'var(--text-secondary)', fontWeight: '600', whiteSpace: 'nowrap' }}>
-                  {isUSD(txAsset.type) && usdCashAsset
-                    ? `USD Nakit: $${availableUsdCash.toLocaleString('en-US', { maximumFractionDigits: 2 })}`
-                    : `Nakit: ₺${Math.round(availableCash).toLocaleString('tr-TR')}`}
-                </span>
-              </div>
-            )}
-            {txType === 'sell' && (
-              <div style={{
-                background: 'var(--bg-elevated)',
-                border: '1px solid var(--border)',
-                borderRadius: '10px',
-                padding: '10px 14px',
-                marginBottom: '16px',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '10px'
-              }}>
-                <input
-                  type="checkbox"
-                  id="creditCash"
-                  checked={creditCashOnSell}
-                  onChange={e => setCreditCashOnSell(e.target.checked)}
-                  style={{ width: '18px', height: '18px', accentColor: 'var(--accent)', cursor: 'pointer' }}
-                />
-                <label htmlFor="creditCash" style={{ fontSize: '13px', color: 'var(--text-primary)', cursor: 'pointer', fontWeight: '600' }}>
-                  💰 Satış tutarını otomatik <strong>{isUSD(txAsset.type) && usdCashAsset ? 'USD Nakit ($)' : 'Nakit'}</strong> hesabına aktar
-                </label>
-              </div>
-            )}
+            {txType === 'buy' && renderCashAccountPanel({
+              checkboxId: 'deductCashBuy',
+              checked: deductCashOnBuy,
+              onCheckedChange: setDeductCashOnBuy,
+              isUsdAccount: txUsesUsd,
+              accounts: txCashAccounts,
+              selectedAccount: activeTxCash,
+              onSelectAccount: setSelectedTxCashId,
+              mode: 'deduct'
+            })}
+            {txType === 'sell' && renderCashAccountPanel({
+              checkboxId: 'creditCash',
+              checked: creditCashOnSell,
+              onCheckedChange: setCreditCashOnSell,
+              isUsdAccount: txUsesUsd,
+              accounts: txCashAccounts,
+              selectedAccount: activeTxCash,
+              onSelectAccount: setSelectedTxCashId,
+              mode: 'credit'
+            })}
             {txError && (
               <div style={{ background: 'var(--red-dim)', border: '1px solid var(--red)', borderRadius: '10px', padding: '10px', marginBottom: '12px', color: 'var(--red)', fontSize: '13px', fontWeight: '600' }}>
                 {txError}
@@ -1152,10 +1249,22 @@ const Assets = () => {
               </div>
             )}
             {manualAsset.type === 'doviz' && (
-              <div style={{ marginBottom: '12px' }}>
-                <label style={labelStyle}>{manualAsset.symbol ? `${manualAsset.symbol} Tutarı (${manualAsset.symbol === 'EUR' ? '€' : manualAsset.symbol === 'USD' ? '$' : manualAsset.symbol})` : 'Döviz Tutarı'}</label>
-                <input type="number" inputMode="decimal" step="any" value={manualForm.value} onChange={e => setManualForm({ ...manualForm, value: e.target.value })} placeholder="1000" style={inputStyle} />
-              </div>
+              <>
+                <div style={{ marginBottom: '12px' }}>
+                  <label style={labelStyle}>{manualAsset.symbol ? `${manualAsset.symbol} Tutarı (${manualAsset.symbol === 'EUR' ? '€' : manualAsset.symbol === 'USD' ? '$' : manualAsset.symbol})` : 'Döviz Tutarı'}</label>
+                  <input type="number" inputMode="decimal" step="any" value={manualForm.value} onChange={e => setManualForm({ ...manualForm, value: e.target.value })} placeholder="1000" style={inputStyle} />
+                </div>
+                {renderCashAccountPanel({
+                  checkboxId: 'syncCashManualDoviz',
+                  checked: syncCashOnManualDoviz,
+                  onCheckedChange: setSyncCashOnManualDoviz,
+                  isUsdAccount: false,
+                  accounts: tryCashAccounts,
+                  selectedAccount: activeManualCash,
+                  onSelectAccount: setSelectedManualCashId,
+                  mode: 'sync'
+                })}
+              </>
             )}
             {manualError && (
               <div style={{ background: 'var(--red-dim)', border: '1px solid var(--red)', borderRadius: '10px', padding: '10px', marginBottom: '12px', color: 'var(--red)', fontSize: '13px', fontWeight: '600' }}>
@@ -1307,37 +1416,16 @@ const Assets = () => {
               </div>
             )
           )}
-          {!isManual && (
-            <div style={{
-              background: 'var(--bg-elevated)',
-              border: '1px solid var(--border)',
-              borderRadius: '10px',
-              padding: '10px 14px',
-              marginBottom: '14px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '10px'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <input
-                  type="checkbox"
-                  id="deductCashNewAsset"
-                  checked={deductCashOnNewAsset}
-                  onChange={e => setDeductCashOnNewAsset(e.target.checked)}
-                  style={{ width: '18px', height: '18px', accentColor: 'var(--accent)', cursor: 'pointer' }}
-                />
-                <label htmlFor="deductCashNewAsset" style={{ fontSize: '13px', color: 'var(--text-primary)', cursor: 'pointer', fontWeight: '600' }}>
-                  💰 Alım tutarını <strong>{isUSD(form.type) && usdCashAsset ? 'USD Nakit ($)' : 'Nakit'}</strong> hesabımdan düş
-                </label>
-              </div>
-              <span style={{ fontSize: '11px', color: (isUSD(form.type) && usdCashAsset ? availableUsdCash > 0 : availableCash > 0) ? 'var(--green)' : 'var(--text-secondary)', fontWeight: '600', whiteSpace: 'nowrap' }}>
-                {isUSD(form.type) && usdCashAsset
-                  ? `USD Nakit: $${availableUsdCash.toLocaleString('en-US', { maximumFractionDigits: 2 })}`
-                  : `Nakit: ₺${Math.round(availableCash).toLocaleString('tr-TR')}`}
-              </span>
-            </div>
-          )}
+          {(!isManual || form.type === 'doviz') && renderCashAccountPanel({
+            checkboxId: 'deductCashNewAsset',
+            checked: deductCashOnNewAsset,
+            onCheckedChange: setDeductCashOnNewAsset,
+            isUsdAccount: newAssetUsesUsd,
+            accounts: newAssetCashAccounts,
+            selectedAccount: activeNewAssetCash,
+            onSelectAccount: setSelectedNewAssetCashId,
+            mode: 'deduct'
+          })}
           <button onClick={handleSave} disabled={saving} style={{ width: '100%', padding: '13px', background: 'var(--accent)', borderRadius: '12px', color: 'white', fontWeight: '700', fontSize: '15px', opacity: saving ? 0.7 : 1, boxShadow: '0 4px 12px rgba(99,102,241,0.3)' }}>
             {saving ? 'Kaydediliyor...' : 'Kaydet'}
           </button>

@@ -8,7 +8,7 @@
     "build": "vite build",
     "lint": "eslint . --ext js,jsx --report-unused-disable-directives --max-warnings 0",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types src/lib/__tests__/faz1.test.ts && node --experimental-strip-types src/lib/__tests__/faz2.test.ts && node --experimental-strip-types src/lib/__tests__/faz3.test.ts && node --experimental-strip-types src/lib/__tests__/benchmark.test.ts && node --experimental-strip-types src/lib/__tests__/faz4.test.ts"
+    "test": "node --experimental-strip-types src/lib/__tests__/faz1.test.ts && node --experimental-strip-types src/lib/__tests__/faz2.test.ts && node --experimental-strip-types src/lib/__tests__/faz3.test.ts && node --experimental-strip-types src/lib/__tests__/benchmark.test.ts && node --experimental-strip-types src/lib/__tests__/faz4.test.ts && node --experimental-strip-types src/lib/__tests__/cashAccounts.test.ts"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.39.0",
